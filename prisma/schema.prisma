@@ -1,0 +1,89 @@
+// Learn more: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum EnrollmentState {
+  pending
+  validating_vin
+  getting_products
+  submitting_enrollment
+  awaiting_callback
+  creating_record
+  notifying
+  completed
+  failed
+  failed_permanent
+}
+
+model Enrollment {
+  id              String           @id @default(uuid())
+  vin             String           @unique
+  requestId       String           @unique
+  brand           String           @default("maruti")
+  state           EnrollmentState  @default(pending)
+  stepData        Json             @default("{}")
+  enrolledProducts String[]
+  errorInfo       Json?
+  retryCount      Int              @default(0)
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  callbacks       EnrollmentCallback[]
+
+  @@index([state])
+  @@index([brand])
+  @@index([createdAt])
+}
+
+model EnrollmentCallback {
+  id           String   @id @default(uuid())
+  enrollmentId String
+  requestId    String
+  productId    String
+  vin          String
+  status       String
+  errorCode    String?
+  receivedAt   DateTime @default(now())
+
+  enrollment   Enrollment @relation(fields: [enrollmentId], references: [id])
+
+  @@index([enrollmentId])
+  @@index([requestId])
+  @@unique([requestId, productId])
+}
+
+model Vehicle {
+  id              String   @id @default(uuid())
+  vin             String   @unique
+  brand           String
+  enrolledProducts String[]
+  oemMetadata     Json
+  active          Boolean  @default(true)
+  enrolledAt      DateTime @default(now())
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([vin])
+  @@index([brand])
+  @@index([active])
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  type      String
+  title     String
+  message   String
+  data      Json?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([read])
+}
