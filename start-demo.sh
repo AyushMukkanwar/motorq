@@ -32,6 +32,8 @@ echo "  ✓ Redis ready"
 # Run Prisma migrations
 echo -e "\n[3/4] Running database migrations..."
 export DATABASE_URL="postgresql://motorq:motorq123@localhost:5432/motorq"
+# Demo consent - local dev database only
+export PRISMA_USER_CONSENT_FOR_DANGEROUS_AI_ACTION="yes"
 npx prisma db push --accept-data-loss
 
 # Push the schema

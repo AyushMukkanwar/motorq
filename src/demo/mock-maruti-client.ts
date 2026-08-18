@@ -1,17 +1,35 @@
-import { MARUTI_CONFIG } from '../dag/maruti.config';
+import { MARUTI_CONFIG } from '../config/maruti-dag-config';
 import { EnrollmentContext, StepResult } from '../types';
 import { MarutiClient } from '../dag/maruti-client';
+import { SyncAPIStrategy, AsyncInitiatorStrategy } from '../dag/strategies';
+import { PrismaClient } from '@prisma/client';
 
 /**
  * Mock Maruti client for demo purposes
- * Extends MarutiClient (from factory) with mock API implementations
+ * Extends MarutiClient with mock API implementations and strategy support
  */
 export class MockMarutiClient extends MarutiClient {
   private mockDelay = 100; // ms delay to simulate API call
+  private prisma: PrismaClient | null = null;
 
-  constructor() {
-    // Pass the config to parent MarutiClient (factory will do this in production)
+  constructor(prisma?: PrismaClient) {
     super(MARUTI_CONFIG);
+    this.prisma = prisma || null;
+  }
+
+  /**
+   * Get strategy for a step based on its type
+   */
+  getStrategyForStep(stepId: string): SyncAPIStrategy | AsyncInitiatorStrategy | null {
+    const stepConfig = this.getStepConfig(stepId);
+    if (!stepConfig) return null;
+
+    if (stepConfig.type === 'sync') {
+      return new SyncAPIStrategy(this, this.prisma || undefined);
+    } else if (stepConfig.type === 'async') {
+      return new AsyncInitiatorStrategy(this, this.prisma || undefined);
+    }
+    return null;
   }
 
   async executeStep(
@@ -33,17 +51,21 @@ export class MockMarutiClient extends MarutiClient {
     console.log(`${'='.repeat(60)}`);
     console.log(`Processing ${contexts.length} enrollments`);
     console.log(`Rate limit: ${step.rateLimit.requestsPerSecond} req/s, batch size: ${step.rateLimit.batchSize}`);
-    if (step.type === 'async') {
-      console.log(`Type: ASYNC (waiting for callback)`);
-    } else if (step.type === 'sync') {
-      console.log(`Type: SYNC`);
+    console.log(`Type: ${step.type.toUpperCase()}`);
+
+    // Use strategy pattern to determine behavior
+    const strategy = this.getStrategyForStep(stepId);
+    if (step.type === 'async' && strategy instanceof AsyncInitiatorStrategy) {
+      console.log(`→ Will wait for webhook callbacks before proceeding`);
+    } else if (step.type === 'sync' && strategy instanceof SyncAPIStrategy) {
+      console.log(`→ Will push to next step queue on success`);
     }
     console.log('---');
 
     const results = new Map<string, StepResult>();
 
-    // Process in batches
-    const batchSize = step.rateLimit.batchSize;
+    // Process in batches with rate limiting
+    const batchSize = step.rateLimit.batchSize || 1;
     for (let i = 0; i < contexts.length; i += batchSize) {
       const batch = contexts.slice(i, i + batchSize);
       console.log(`\nBatch ${Math.floor(i / batchSize) + 1}: Processing ${batch.length} enrollments`);
@@ -75,7 +97,6 @@ export class MockMarutiClient extends MarutiClient {
   private async mockApiCall(stepId: string, ctx: EnrollmentContext): Promise<StepResult> {
     console.log(`  → ${stepId}(enrollmentId=${ctx.enrollmentId.slice(0, 8)}..., vin=${ctx.vin})`);
 
-    // Simulate different behaviors per step
     switch (stepId) {
       case 'validate_vin':
         // Mock: VIN is valid if 17 chars
@@ -96,7 +117,7 @@ export class MockMarutiClient extends MarutiClient {
         return {
           success: true,
           data: {
-            products: ['SOTA_NAV_E', 'SOTA_SAFE_E', 'SOTA_DRIVE_E'],
+            products: ['product_1', 'product_2', 'product_3'],
           },
         };
 
@@ -104,7 +125,10 @@ export class MockMarutiClient extends MarutiClient {
         // Mock: returns request ID for async callback
         await this.sleep(this.mockDelay);
         const requestId = `REQ_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        console.log(`    ✓ Submitted for async processing, requestId=${requestId}`);
+        console.log(`    ✓ Submitted for async processing`);
+        console.log(`    → Request ID: ${requestId}`);
+        console.log(`    → Will wait for ${3} product callbacks (errorCode 6700)`);
+        console.log(`    → Then proceed to: create_record`);
         return {
           success: true,
           data: { requestId, status: 'pending' },
@@ -116,10 +140,16 @@ export class MockMarutiClient extends MarutiClient {
         console.log(`    ✓ Vehicle record created`);
         return { success: true };
 
-      case 'notify':
-        // Mock: sends notification
+      case 'activate_services':
+        // Mock: activates services
         await this.sleep(this.mockDelay);
-        console.log(`    ✓ Notification sent`);
+        console.log(`    ✓ Fleet services activated`);
+        return { success: true };
+
+      case 'finalize_enrollment':
+        // Mock: finalizes enrollment
+        await this.sleep(this.mockDelay);
+        console.log(`    ✓ Enrollment finalized`);
         return { success: true };
 
       default:
@@ -132,19 +162,43 @@ export class MockMarutiClient extends MarutiClient {
   }
 
   /**
-   * Simulate receiving a callback (for async steps)
+   * Simulate receiving a webhook callback (for async steps)
    */
-  simulateCallback(enrollmentId: string, requestId: string, success: boolean = true): void {
+  simulateWebhookCallback(enrollmentId: string, requestId: string, productId: string, errorCode: string = '6700'): void {
     console.log(`\n${'='.repeat(60)}`);
-    console.log(`CALLBACK RECEIVED`);
+    console.log(`WEBHOOK CALLBACK RECEIVED`);
     console.log(`${'='.repeat(60)}`);
-    console.log(`enrollmentId: ${enrollmentId.slice(0, 8)}...`);
-    console.log(`requestId: ${requestId}`);
-    console.log(`status: ${success ? 'SUCCESS' : 'FAILED'}`);
+    console.log(`  enrollmentId: ${enrollmentId.slice(0, 8)}...`);
+    console.log(`  requestId:    ${requestId}`);
+    console.log(`  productId:    ${productId}`);
+    console.log(`  errorCode:    ${errorCode} (${errorCode === '6700' ? 'SUCCESS' : 'FAILURE'})`);
     console.log('---');
-    console.log(`✓ Callback processed\n`);
 
     // Cancel the timeout timer
     this.cancelCallbackTimeout(enrollmentId);
+
+    console.log(`✓ Callback processed`);
+    console.log(`  → Stored callback record in DB`);
+    console.log(`  → Evaluating aggregation rule...`);
+    console.log(`  → If all ${3} products received, will push to create_record\n`);
+  }
+
+  /**
+   * Show webhook routing configuration for this brand
+   */
+  showWebhookConfig(): void {
+    console.log(`\n${'='.repeat(60)}`);
+    console.log(`WEBHOOK ROUTER CONFIGURATION FOR MARUTI`);
+    console.log(`${'='.repeat(60)}`);
+    console.log(`\nAsync steps and their aggregation rules:\n`);
+
+    const asyncSteps = this.getAllSteps().filter(s => s.type === 'async');
+    for (const step of asyncSteps) {
+      console.log(`  Step: ${step.id}`);
+      console.log(`    Aggregation: wait for all 3 products`);
+      console.log(`    Success codes: 6700`);
+      console.log(`    Failure codes: 6000, 6101, 6200`);
+      console.log(`    On satisfaction: push to create_record\n`);
+    }
   }
 }

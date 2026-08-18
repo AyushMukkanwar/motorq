@@ -196,8 +196,13 @@ src/
 │   ├── dag-engine.ts             # Topological sort, getReadySteps
 │   ├── rate-limiter.ts           # Token bucket implementation
 │   ├── brand-client.ts           # GenericBrandClient with all logic
-│   ├── maruti-client.ts          # Maruti-specific overrides + factory
-│   ├── maruti.config.ts          # Maruti configuration
+│   ├── step-strategy.ts          # StepStrategy interface & registry
+│   ├── webhook-router.ts         # Global webhook router
+│   ├── strategies/
+│   │   ├── index.ts
+│   │   ├── sync-api.strategy.ts  # SyncAPIStrategy
+│   │   ├── async-initiator.strategy.ts  # AsyncInitiatorStrategy
+│   │   └── webhook-receiver.strategy.ts  # WebhookReceiverStrategy
 │   └── index.ts
 ├── types/
 │   └── index.ts                  # BrandClient, StepConfig, BrandConfig
@@ -212,7 +217,9 @@ src/
 │   ├── enrollment.controller.ts
 │   └── webhook.controller.ts
 └── config/
-    └── config.module.ts
+    ├── maruti.config.ts          # Maruti configuration
+    ├── maruti-dag-config.ts      # Maruti DAG with all steps
+    └── maruti-webhook-config.ts  # Maruti webhook aggregation rules
 ```
 
 ---
@@ -242,49 +249,183 @@ src/
 - [x] `startCallbackTimeout` - starts timer when entering async step
 - [x] `cancelCallbackTimeout` - cancels timer when callback arrives
 
-### Phase 7: Testing (Pending)
+### Phase 7: Step Strategy Pattern ✅
+
+- [x] `StepStrategy` abstract base class with interface
+- [x] `SyncAPIStrategy` - sync execution, pushes to next queue on success
+- [x] `AsyncInitiatorStrategy` - initiates async process, waits for callback
+- [x] `WebhookReceiverStrategy` - defines aggregation rules for webhook router
+- [x] `StepStrategyRegistry` - lookup strategies by step type
+
+### Phase 8: Global Webhook Router ✅
+
+- [x] Central webhook endpoint per brand
+- [x] RequestId correlation to enrollment
+- [x] Aggregation rule evaluation (count, all_products, percentage, any)
+- [x] DAG resume on rule satisfaction
+
+### Phase 9: Testing (Pending)
 
 ---
 
-## Adding a New Brand
+## Step Strategy Pattern
 
-1. Create configuration file:
+The system uses a **Strategy Pattern** for step execution, allowing different execution behaviors based on step type.
+
+### StepStrategy Interface
 
 ```typescript
-// src/dag/ford.config.ts
+interface StepExecutionContext {
+  stepId: string;
+  stepConfig: StepConfig;
+  enrollments: EnrollmentContext[];
+  brand: string;
+}
+
+abstract class StepStrategy {
+  abstract readonly type: 'sync' | 'async' | 'webhook';
+  abstract execute(context: StepExecutionContext): Promise<StepStrategyResult>;
+}
+```
+
+### Available Strategies
+
+| Strategy | Type | Behavior |
+|----------|------|----------|
+| `SyncAPIStrategy` | `sync` | Calls API, pushes to next queue on success |
+| `AsyncInitiatorStrategy` | `async` | Initiates async process, updates DB to `awaiting_callback`, does NOT push to next queue (waits for webhook) |
+| `WebhookReceiverStrategy` | `webhook` | Passive configuration for webhook router's aggregation rules |
+
+### Strategy Execution Flow
+
+```
+Queue Worker → Get Step Config → Lookup Strategy by type → Execute Strategy
+                                                          ↓
+                                    ┌─────────────────────────────────────┐
+                                    │ SyncAPIStrategy                      │
+                                    │ - Call API with rate limiting        │
+                                    │ - Push to next step's queue on ok   │
+                                    └─────────────────────────────────────┘
+                                    ┌─────────────────────────────────────┐
+                                    │ AsyncInitiatorStrategy               │
+                                    │ - Call initiation API               │
+                                    │ - Store requestId + update state    │
+                                    │ - Start callback timeout            │
+                                    │ - DO NOT push to next queue         │
+                                    └─────────────────────────────────────┘
+```
+
+## Global Webhook Router
+
+Central endpoint (`/api/webhooks/{brand}`) that handles all async callbacks:
+
+### Flow
+
+```
+1. Receive callback (requestId, productId, vin, status, errorCode)
+       ↓
+2. Correlate to enrollment via requestId
+       ↓
+3. Store callback record in DB
+       ↓
+4. Interpret error code (retry/complete/ignore/fail)
+       ↓
+5. Evaluate aggregation rule for this step
+   - Count-based: wait for N successful callbacks
+   - All-products: wait for all expected products
+   - Percentage: wait for X% success rate
+   - Any: proceed on first success
+       ↓
+6. If rule satisfied:
+   - Update enrollment state to next step
+   - Push VIN to next step's queue
+   ```
+
+### Webhook Configuration
+
+Each async step has a corresponding webhook config:
+
+```typescript
+{
+  stepId: 'submit_enrollment',
+  aggregation: {
+    type: 'all_products',
+    expectedProducts: ['product_1', 'product_2', 'product_3'],
+    successCodes: ['6700'],
+    failureCodes: ['6000', '6101', '6200'],
+  },
+  nextStep: 'create_record',
+}
+```
+
+## Adding a New Brand
+
+1. Create DAG configuration file:
+
+```typescript
+// src/config/ford-dag-config.ts
 export const FORD_CONFIG: BrandConfig = {
   brand: 'ford',
   api: { ... },
   steps: [
-    { id: 'validate_ownership', dependencies: [], rateLimit: { requestsPerSecond: 5 }, ... },
-    { id: 'check_eligibility', dependencies: ['validate_ownership'], ... },
+    { id: 'validate_ownership', type: 'sync', dependencies: [], rateLimit: { requestsPerSecond: 5 }, ... },
+    { id: 'check_eligibility', type: 'sync', dependencies: ['validate_ownership'], ... },
+    { id: 'submit_enrollment', type: 'async', dependencies: ['check_eligibility'], ... },
     // ...
   ],
   callback: { timeout: '12h' },
 };
 ```
 
-2. Add to factory:
+2. Create webhook configuration file (if async steps exist):
+
+```typescript
+// src/config/ford-webhook-config.ts
+export const FORD_WEBHOOK_CONFIG: FordWebhookStepConfig[] = [
+  {
+    stepId: 'submit_enrollment',
+    aggregation: { type: 'count', count: 2, successCodes: ['6700'] },
+    nextStep: 'activate_services',
+  },
+];
+```
+
+3. Add to factory:
 
 ```typescript
 // src/dag/maruti-client.ts
 case 'ford': return new GenericBrandClient(config);  // Or custom FordClient
 ```
 
-3. Register in app.module:
+4. Register in app.module and create WebhookRouter:
 
 ```typescript
-{
-  provide: 'BRAND_CLIENTS',
-  useFactory: (factory: BrandClientFactory) => {
-    return new Map([
-      [factory.create(MARUTI_CONFIG).brand, factory.create(MARUTI_CONFIG)],
-      [factory.create(FORD_CONFIG).brand, factory.create(FORD_CONFIG)],
-    ]);
-  },
-  inject: [BrandClientFactory],
-}
+// src/app.module.ts
+const fordClient = factory.create(FORD_CONFIG);
+const fordWebhookRouter = webhookRouterFactory.createRouter(
+  'ford',
+  fordClient,
+  FORD_WEBHOOK_CONFIG.map(toWebhookRouterConfig)
+);
 ```
+
+---
+
+## Running the Demo
+
+```bash
+# Start PostgreSQL and Redis
+docker-compose up -d
+
+# Run the demo
+npx tsx src/demo/demo.ts
+```
+
+The demo shows:
+- DAG execution with step strategy pattern
+- SyncAPIStrategy for validate_vin and get_products
+- AsyncInitiatorStrategy for submit_enrollment (with webhook callback simulation)
+- WebhookRouter aggregation evaluation
 
 ---
 
